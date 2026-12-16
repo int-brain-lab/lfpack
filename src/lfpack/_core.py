@@ -1186,7 +1186,7 @@ class LFPackReader(_spikeglx.Reader):
     >>> sr4.geometry['y'].shape                    # (nc // 4,)
     """
 
-    def __init__(self, h5_file, recording=None, scale=0, bin_channels=1):
+    def __init__(self, h5_file, recording=None, scale=0, bin_channels=1, drift=None, drift_kwargs=None):
         import h5py
 
         self._h5_file = h5_file if hasattr(h5_file, "read") else Path(h5_file)
@@ -1194,6 +1194,9 @@ class LFPackReader(_spikeglx.Reader):
         self._codec = None
         self._raw = None  # is_open sentinel (None → closed)
         self._geometry = None
+        self._drift = None
+        self._drift_kwargs = dict(drift_kwargs or {})
+        self._kriging = None
         self.ignore_warnings = False
         self.file_bin = self._h5_file
         self.file_meta_data = None
@@ -1252,7 +1255,24 @@ class LFPackReader(_spikeglx.Reader):
         self._nsync = 0
         # Data is already in volts; s2v = 1.0 for all channels.
         self.channel_conversion_sample2v = {"samples": np.ones(self._nc, dtype=np.float32)}
+        self.drift = drift
         self.open()
+
+    @property
+    def drift(self):
+        """Optional ``DriftEstimate`` applied on-the-fly in the SVD spatial domain on every read."""
+        return self._drift
+
+    @drift.setter
+    def drift(self, value):
+        self._drift = value
+        if value is None:
+            self._kriging = None
+        elif self._kriging is None:
+            from lfpack._drift import _KrigingCache
+
+            kw = {k: v for k, v in self._drift_kwargs.items() if k in ("sigma_um", "p", "reg")}
+            self._kriging = _KrigingCache(self._geometry, **kw)
 
     @property
     def bin_channels(self):
@@ -1703,8 +1723,13 @@ class LFPackReader(_spikeglx.Reader):
         last_chunk = (last_sample - 1) // chunk
 
         pieces = []
+        border_mode = self._drift_kwargs.get("border_mode", "clip")
         for ci in range(first_chunk, last_chunk + 1):
             c = LFPCompressed(**self._codec.chunk(ci))
+            if self._drift is not None:
+                t_mid = self._sample_to_time(ci * chunk + 0.5 * c.ns_original)
+                w = self._kriging.weights(self._drift.at(t_mid, self._geometry["y"]), border_mode=border_mode)
+                c.U_scaled = (w @ c.U_scaled).astype(np.float32)
             pieces.append(decompress(c, bin_channels=bin_channels))  # (nc[_binned], ns_chunk_i)
 
         full = np.concatenate(pieces, axis=1)  # (nc[_binned], total_samples)

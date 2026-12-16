@@ -17,6 +17,12 @@ from lfpack._core import (  # noqa: F401
     run_cadzow_checkpoint,
     subset_h5,
 )
+from lfpack._drift import (  # noqa: F401
+    DriftEstimate,
+    apply_drift,
+    estimate_drift,
+    kriging_weights,
+)
 from lfpack._legacy import upgrade_h5  # noqa: F401
 from lfpack._provenance import _version
 from lfpack._sync import SYNC_ATTRS, clear_sync_attrs, write_sync_attrs  # noqa: F401

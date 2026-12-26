@@ -7,6 +7,7 @@ Compress LFP recordings to HDF5.
 | | |
 | --- | --- |
 | [compress_bin_to_h5](compress_bin_to_h5.qmd#lfpack.compress_bin_to_h5) | Full pipeline: raw LFP binary → decimate → Cadzow denoise → SVD+WP compress → HDF5. |
+| [preprocess_bin](preprocess_bin.qmd#lfpack.preprocess_bin) | Pre-process a raw LFP binary without compressing it: the first stage of `compress_bin_to_h5`. |
 | [compress_to_h5](compress_to_h5.qmd#lfpack.compress_to_h5) | Compress a decimated (ns, nc) .npy into a format-2 HDF5 archive, chunk by chunk. |
 | [compress_pipeline](compress_pipeline.qmd#lfpack.compress_pipeline) | Full LFP compression pipeline: Cadzow denoise → SVD-adapt → WP threshold. |
 | [compress](compress.qmd#lfpack.compress) | Compress an LFP snippet using adaptive SVD and wavelet-packet thresholding. |
@@ -21,6 +22,7 @@ Core data structures.
 | | |
 | --- | --- |
 | [LFPCompressed](LFPCompressed.qmd#lfpack.LFPCompressed) | Compressed representation of an (nc, ns) LFP matrix. |
+| [PreprocessedLFP](PreprocessedLFP.qmd#lfpack.PreprocessedLFP) | Output of `preprocess_bin`: decimated, cleaned LFP on disk, before any compression. |
 
 ## Reader
 

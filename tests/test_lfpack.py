@@ -74,6 +74,66 @@ def _write_v1_copy(src_h5, dst_h5):
                 _write_chunks_v1(scale, results)
 
 
+def _write_sglx_lf(folder, volts, fs=2500):
+    """Write NP1 LF volts (384, ns) as a SpikeGLX .bin / .meta pair and return the .bin path."""
+    ns = volts.shape[1]
+    raw = np.zeros((ns, 385), dtype=np.int16)
+    raw[:, :384] = np.round(volts.T / (0.6 / 512 / 250))  # LF gain 250
+    bin_file = Path(folder).joinpath("probe.imec0.lf.bin")
+    raw.tofile(bin_file)
+    meta = {
+        "typeThis": "imec",
+        "imDatPrb_type": 0,
+        "imDatPrb_sn": 0,
+        "nSavedChans": 385,
+        "snsApLfSy": "0,384,1",
+        "imSampRate": fs,
+        "imAiRangeMax": 0.6,
+        "fileTimeSecs": ns / fs,
+        "fileSizeBytes": raw.nbytes,
+        "~imroTbl": "(0,384)" + "".join(f"({i} 0 0 500 250)" for i in range(384)),
+    }
+    bin_file.with_suffix(".meta").write_text("".join(f"{k}={v}\n" for k, v in meta.items()))
+    return bin_file
+
+
+class TestPreprocessBin(unittest.TestCase):
+    """Pre-processing stage alone, from a SpikeGLX file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = np.arange(20_000) / 2500
+        depth = np.sin(np.linspace(0, 4 * np.pi, 384))
+        self.volts = 200e-6 * depth[:, None] * np.sin(2 * np.pi * 10 * t)[None]
+        self.volts += np.random.default_rng(0).normal(0, 5e-6, self.volts.shape)
+        self.bin_file = _write_sglx_lf(self.tmp.name, self.volts)
+        self.kwargs = dict(cadzow=False, channel_labels=np.zeros(384), n_jobs=1)
+
+    def test_output_is_decimated_volts(self):
+        pre = lfpack.preprocess_bin(self.bin_file, Path(self.tmp.name).joinpath("pre.npy"), **self.kwargs)
+        sr = pre.open()
+        self.assertEqual((sr.ns, sr.nc, sr.fs), (2000, 384, 250.0))
+        np.testing.assert_array_equal(sr.geometry["y"], pre.h["y"])
+        np.testing.assert_array_equal(sr[100:200, :], np.load(pre.file)[100:200])
+        # 10 Hz is in the pass band: same waveform and scale as the input, once per ten samples
+        x, ref = sr[500:1500, 48], self.volts[48, 5000:15000:10]
+        self.assertGreater(np.corrcoef(x, ref)[0, 1], 0.99)
+        self.assertAlmostEqual(x.std() / ref.std(), 1.0, delta=0.05)
+        self.assertEqual(pre.saturation_attrs["n_saturated_samples"], 0)
+        self.assertFalse(list(Path(self.tmp.name).glob("*saturation_tmp*")))
+
+    def test_compress_bin_to_h5_uses_it(self):
+        tmp = Path(self.tmp.name)
+        pre = lfpack.preprocess_bin(self.bin_file, tmp.joinpath("pre.npy"), **self.kwargs)
+        lfpack.compress_bin_to_h5(self.bin_file, tmp.joinpath("a.h5"), recording="r", **self.kwargs)
+        lfpack.compress_to_h5(pre.file, tmp.joinpath("b.h5"), recording="r", h=pre.h, fs=pre.fs)
+        with lfpack.LFPackReader(tmp.joinpath("a.h5")) as a, lfpack.LFPackReader(tmp.joinpath("b.h5")) as b:
+            np.testing.assert_array_equal(a[:, :], b[:, :])
+            self.assertEqual(a.provenance["processing"]["q"], 10)
+        self.assertFalse(tmp.joinpath("a.cadzow_tmp.npy").exists())
+
+
 class TestLfpack(unittest.TestCase):
     def setUp(self):
         self.data = _synthetic_lfp()

@@ -5,7 +5,7 @@ bibliography: ../references.bib
 
 `compress_bin_to_h5` turns a raw 2500 Hz SpikeGLX LFP binary into an lfpack file in two
 stages: preprocessing to a 250 Hz float32 array (checkpointed as `.npy`), then the codec.
-`compress_to_h5` runs the codec alone. Cadzow denoising is on by default with the latest
+`preprocess_bin` runs the first stage alone and `compress_to_h5` the codec alone. Cadzow denoising is on by default with the latest
 ibl-neuropixel settings; `cadzow=False` gives pure decimation.
 The software versions and the settings used are stored in the file ([provenance](#provenance)).
 
@@ -32,6 +32,17 @@ Gavish-Donoho singular-value shrinkage, on the full lateral × depth grid for th
 They are the default; `cadzow_kwargs` keys override them. Dead and noisy channels are also passed to Cadzow, which
 estimates them from its fit (`bad_channels_as_missing=True`), so they are not interpolated again after it;
 pass `False` to interpolate them instead.
+
+To use the clean LFP without the codec, stop after this stage:
+
+```python
+import lfpack
+
+pre = lfpack.preprocess_bin("my_recording.lf.cbin", "my_recording_lf250.npy")
+sr = pre.open()  # spikeglx.Reader at 250 Hz, in volts, with the probe geometry
+```
+
+`pre` also holds the channel labels, the saturated intervals and the settings used.
 
 ## Provenance {#provenance}
 

@@ -7,6 +7,7 @@ Lossy encode/decode pipeline: decimation → Cadzow denoising → adaptive SVD
 from lfpack._core import (  # noqa: F401
     LFPackReader,
     LFPCompressed,
+    PreprocessedLFP,
     cadzow_lfp_kwargs,
     compress,
     compress_bin_to_h5,
@@ -14,6 +15,7 @@ from lfpack._core import (  # noqa: F401
     compress_to_h5,
     decompress,
     merge_h5,
+    preprocess_bin,
     run_cadzow_checkpoint,
     subset_h5,
 )

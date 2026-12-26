@@ -4,6 +4,7 @@ website:
     - reference/index.qmd
     - contents:
       - reference/compress_bin_to_h5.qmd
+      - reference/preprocess_bin.qmd
       - reference/compress_to_h5.qmd
       - reference/compress_pipeline.qmd
       - reference/compress.qmd
@@ -13,6 +14,7 @@ website:
       section: Compression
     - contents:
       - reference/LFPCompressed.qmd
+      - reference/PreprocessedLFP.qmd
       section: Data types
     - contents:
       - reference/LFPackReader.qmd

@@ -50,6 +50,7 @@ quartodoc:
       desc: "Compress LFP recordings to HDF5."
       contents:
         - compress_bin_to_h5
+        - preprocess_bin
         - compress_to_h5
         - compress_pipeline
         - compress
@@ -60,6 +61,7 @@ quartodoc:
       desc: "Core data structures."
       contents:
         - LFPCompressed
+        - PreprocessedLFP
     - title: "Reader"
       desc: "Random-access decompression."
       contents:

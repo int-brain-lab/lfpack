@@ -1,0 +1,41 @@
+# PreprocessedLFP { #lfpack.PreprocessedLFP }
+
+```python
+PreprocessedLFP(
+    file,
+    fs,
+    h,
+    channel_labels=None,
+    saturation_intervals=None,
+    saturation_attrs=None,
+    processing=dict(),
+)
+```
+
+Output of `preprocess_bin`: decimated, cleaned LFP on disk, before any compression.
+
+## Attributes {.doc-section .doc-section-attributes}
+
+| Name                 | Type                            | Description                                                                                          |
+|----------------------|---------------------------------|------------------------------------------------------------------------------------------------------|
+| file                 | Path                            | ``.npy`` array of shape (ns, nc), float32, in volts.                                                 |
+| fs                   | float                           | Sampling rate after decimation [Hz].                                                                 |
+| h                    | dict                            | Probe geometry with keys 'x' and 'y' [µm], one entry per column of `file`.                           |
+| channel_labels       | ndarray of shape (nc,) or None  | 0=good, 1=dead, 2=noisy, 3=outside brain.  None if `file` already existed and no labels were passed. |
+| saturation_intervals | ndarray of shape (n, 2) or None | Saturated [start, stop) samples at the raw sampling rate.  None if detection was off.                |
+| saturation_attrs     | dict or None                    | Saturation summary and detection settings.                                                           |
+| processing           | dict                            | Settings actually used (Cadzow, decimation factor, highpass, CAR).                                   |
+
+## Methods
+
+| Name | Description |
+| --- | --- |
+| [open](#lfpack.PreprocessedLFP.open) | Return a ``spikeglx.Reader`` on `file`: ``sr[i0:i1, :]`` is (samples, channels) in volts. |
+
+### open { #lfpack.PreprocessedLFP.open }
+
+```python
+PreprocessedLFP.open()
+```
+
+Return a ``spikeglx.Reader`` on `file`: ``sr[i0:i1, :]`` is (samples, channels) in volts.

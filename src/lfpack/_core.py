@@ -868,6 +868,227 @@ def subset_h5(src_h5, dst_h5, recordings, missing="raise"):
     return dst_h5.resolve()
 
 
+@dataclasses.dataclass
+class PreprocessedLFP:
+    """
+    Output of `preprocess_bin`: decimated, cleaned LFP on disk, before any compression.
+
+    Attributes
+    ----------
+    file : Path
+        ``.npy`` array of shape (ns, nc), float32, in volts.
+    fs : float
+        Sampling rate after decimation [Hz].
+    h : dict
+        Probe geometry with keys 'x' and 'y' [µm], one entry per column of `file`.
+    channel_labels : ndarray of shape (nc,) or None
+        0=good, 1=dead, 2=noisy, 3=outside brain.  None if `file` already existed and no labels were passed.
+    saturation_intervals : ndarray of shape (n, 2) or None
+        Saturated [start, stop) samples at the raw sampling rate.  None if detection was off.
+    saturation_attrs : dict or None
+        Saturation summary and detection settings.
+    processing : dict
+        Settings actually used (Cadzow, decimation factor, highpass, CAR).
+    """
+
+    file: Path
+    fs: float
+    h: dict
+    channel_labels: np.ndarray | None = None
+    saturation_intervals: np.ndarray | None = None
+    saturation_attrs: dict | None = None
+    processing: dict = dataclasses.field(default_factory=dict)
+
+    def open(self) -> _spikeglx.Reader:
+        """Return a ``spikeglx.Reader`` on `file`: ``sr[i0:i1, :]`` is (samples, channels) in volts."""
+        sr = _spikeglx.Reader(self.file, nc=len(self.h["x"]), fs=self.fs)
+        sr._fs = float(self.fs)  # the Reader truncates fs to an integer
+        sr.geometry = self.h
+        return sr
+
+
+def preprocess_bin(
+    bin_file,
+    out_npy,
+    q=10,
+    h=None,
+    cadzow=True,
+    cadzow_kwargs=None,
+    channel_labels=None,
+    n_jobs=4,
+    highpass_cutoff=0.5,
+    car=True,
+    fig_dir=None,
+    detect_saturation=True,
+    saturation_kwargs=None,
+):
+    """
+    Pre-process a raw LFP binary without compressing it: the first stage of `compress_bin_to_h5`.
+
+    In order: saturation detection and bad-channel detection on the raw band; ADC sample alignment (NP1);
+    highpass; bad-channel interpolation; common median reference; decimation; Cadzow denoising; muting of the
+    saturated stretches.  The result is streamed to disk, so the recording never has to fit in memory.
+
+    Parameters
+    ----------
+    bin_file : path-like
+        SpikeGLX LFP binary (.cbin or .bin), with its .meta file in the same directory.
+    out_npy : path-like
+        Output array (ns // q, nc), float32, in volts.  The removed common median is saved next to it as
+        ``<stem>_car.npy``.  An existing file is reused as is: delete it to process the recording again.
+    q, h, cadzow, cadzow_kwargs, channel_labels, n_jobs, highpass_cutoff, car, fig_dir, detect_saturation, \
+saturation_kwargs
+        See `compress_bin_to_h5`.
+
+    Returns
+    -------
+    PreprocessedLFP
+        Output file, sampling rate, geometry, channel labels, saturation and settings.
+
+    Raises
+    ------
+    ValueError
+        With ``cadzow=True``, if channels share a position (multi-shank recordings): split them by shank first.
+
+    Examples
+    --------
+    >>> pre = lfpack.preprocess_bin("probe.lf.cbin", "probe_lf250.npy")
+    >>> sr = pre.open()  # 250 Hz reader with the probe geometry
+    """
+    from ibldsp.voltage import (
+        detect_bad_channels_cbin,
+        resample_denoise_lfp_cbin,
+        saturation_cbin,
+    )
+
+    bin_file, out_npy = Path(bin_file), Path(out_npy)
+    n_jobs = os.cpu_count() if n_jobs == -1 else n_jobs
+
+    sr = _spikeglx.Reader(bin_file)
+    nc = sr.nc - sr.nsync
+    fs_lf = sr.fs / q
+
+    if h is None:
+        # Real probe geometry from the SpikeGLX channel map so non-NP1 probes (e.g. NP2
+        # single-shank) get true site positions, not a default NP1 header.  sort=True
+        # matches the Reader's default channel sorting used by the pre-processing.  Falls
+        # back to the NP1 header when the meta has no geometry map (older NP1 recordings).
+        _h = _spikeglx.geometry_from_meta(sr.meta, nc=nc, sort=True)
+        if _h is None:
+            _h = neuropixel.trace_header(version=1)
+        h = {k: np.asarray(v)[:nc] for k, v in _h.items()}
+
+    checkpoint_existed = out_npy.exists()
+
+    # Saturation detection on the raw LFP band, before any pre-processing obscures the
+    # clipping.  Produces (a) a boolean .npy used to late-mute the saturated stretches on
+    # the decimated output (after Cadzow), and (b) an interval table that
+    # compress_bin_to_h5 stores at insertion level in the HDF5 file.
+    # saturation_cbin runs its chunk detection in parallel over n_jobs workers.
+    saturation_file = None
+    saturation_intervals = None
+    saturation_attrs = None
+    sat_mute_window = 7
+    if detect_saturation:
+        import pandas as pd
+
+        sat_kwargs = dict(saturation_kwargs or {})
+        sat_mute_window = int(sat_kwargs.get("mute_window_samples", 7))
+        max_voltage = sat_kwargs.get("max_voltage", sr.range_volts[: sr.nc - sr.nsync])
+        v_per_sec = sat_kwargs.get("v_per_sec", None)
+        print("Detecting saturation …")
+        saturation_file = out_npy.with_suffix(".saturation_tmp.npy")
+        sat_pqt = saturation_cbin(
+            sr,
+            file_saturation=saturation_file,
+            n_jobs=n_jobs,
+            max_voltage=max_voltage,
+            v_per_sec=v_per_sec,
+            proportion=sat_kwargs.get("proportion", 0.2),
+            mute_window_samples=sat_mute_window,
+        )
+        df_sat = pd.read_parquet(sat_pqt)
+        saturation_intervals = df_sat[["start_sample", "stop_sample"]].to_numpy(np.int64)
+        if saturation_intervals.size:
+            n_saturated = int((saturation_intervals[:, 1] - saturation_intervals[:, 0]).sum())
+        else:
+            n_saturated = 0
+        saturation_attrs = {
+            "fs": float(sr.fs),
+            "ns_total": int(sr.ns),
+            "n_saturated_samples": n_saturated,
+            "saturated_fraction": float(n_saturated / sr.ns) if sr.ns else 0.0,
+            "v_per_sec": float(v_per_sec) if v_per_sec is not None else float("nan"),
+            "proportion": float(sat_kwargs.get("proportion", 0.2)),
+            "mute_window_samples": sat_mute_window,
+            "muted": bool(not checkpoint_existed),
+        }
+        n_int = 0 if saturation_intervals is None else saturation_intervals.shape[0]
+        print(f"  {n_int} saturated interval(s), {saturation_attrs['saturated_fraction']:.4%} of samples")
+
+    cadzow_params = None
+    if cadzow:
+        cadzow_params = {"bad_channels_as_missing": True, **cadzow_lfp_kwargs(h, **(cadzow_kwargs or {}))}
+
+    # Stage 1: decimate (+ optional Cadzow) → float32 checkpoint
+    if checkpoint_existed:
+        print(f"Using existing Cadzow checkpoint {out_npy}")
+    else:
+        if channel_labels is None:
+            print("Detecting bad channels …")
+            channel_labels, xfeats_med = detect_bad_channels_cbin(sr, return_features=True)
+            n_bad = int(np.sum(channel_labels != 0))
+            print(f"  {n_bad} / {nc} channels flagged (labels: {np.unique(channel_labels, return_counts=True)})")
+            if fig_dir is not None:
+                import matplotlib.pyplot as plt
+                from ibldsp.plots import show_channels_labels
+
+                batch_dur = 1e4 / sr.fs
+                t_mid = (sr.rl - batch_dur) / 2
+                sl = slice(int(t_mid * sr.fs), int((t_mid + batch_dur) * sr.fs))
+                raw_batch = sr[sl, :nc].T
+                fig, _ = show_channels_labels(raw_batch, sr.fs, channel_labels, xfeats_med, psd_hf_threshold=1.4)
+                fig.suptitle(bin_file.stem, fontsize=9)
+                fig_path = Path(fig_dir).joinpath(f"bad_channels_{bin_file.stem}.png")
+                fig.savefig(fig_path, dpi=150)
+                plt.close(fig)
+                print(f"  Channel labels figure → {fig_path}")
+        resample_denoise_lfp_cbin(
+            bin_file,
+            q=q,
+            output=out_npy,
+            dtype=np.float32,
+            channel_labels=channel_labels,
+            highpass_cutoff=highpass_cutoff,
+            car=car,
+            cadzow_kwargs=cadzow_params,
+            n_jobs=n_jobs,
+            saturation_file=saturation_file,
+            mute_window_samples=sat_mute_window,
+        )
+
+    if saturation_file is not None:
+        saturation_file.unlink(missing_ok=True)
+        saturation_file.with_suffix(".pqt").unlink(missing_ok=True)
+
+    return PreprocessedLFP(
+        file=out_npy,
+        fs=fs_lf,
+        h=h,
+        channel_labels=channel_labels,
+        saturation_intervals=saturation_intervals,
+        saturation_attrs=saturation_attrs,
+        processing={
+            # a reused checkpoint was made by an earlier call: its settings are not known here
+            "cadzow": None if checkpoint_existed else cadzow_params,
+            "q": q,
+            "highpass_cutoff": highpass_cutoff,
+            "car": car,
+            "checkpoint_reused": checkpoint_existed,
+        },
+    )
+
+
 def compress_bin_to_h5(
     bin_file,
     out_h5,
@@ -895,6 +1116,7 @@ def compress_bin_to_h5(
     """
     Full pipeline: raw LFP binary → decimate → Cadzow denoise → SVD+WP compress → HDF5.
 
+    The steps before compression are `preprocess_bin`, which can be used on its own.
     Decimation uses ibldsp.voltage.resample_denoise_lfp_cbin (FIR anti-aliasing).  Cadzow
     denoising is performed inside each decimation worker unless *cadzow* is False.
     An intermediate float32 checkpoint (.npy) is always written — either to the path given
@@ -978,164 +1200,53 @@ def compress_bin_to_h5(
     Path
         Path to the output HDF5 file.
     """
-    from ibldsp.voltage import (
-        detect_bad_channels_cbin,
-        resample_denoise_lfp_cbin,
-        saturation_cbin,
-    )
-
-    bin_file = Path(bin_file)
     out_h5 = Path(out_h5)
     if recording is None:
-        recording = bin_file.stem
-    n_jobs = os.cpu_count() if n_jobs == -1 else n_jobs
+        recording = Path(bin_file).stem
 
-    sr = _spikeglx.Reader(bin_file)
-    nc = sr.nc - sr.nsync
-    fs_lf = sr.fs / q
-    sglx_meta = sr.meta
-
-    if h is None:
-        # Real probe geometry from the SpikeGLX channel map so non-NP1 probes (e.g. NP2
-        # single-shank) get true site positions, not a default NP1 header.  sort=True
-        # matches the Reader's default channel sorting used by the pre-processing.  Falls
-        # back to the NP1 header when the meta has no geometry map (older NP1 recordings).
-        _h = _spikeglx.geometry_from_meta(sglx_meta, nc=nc, sort=True)
-        if _h is None:
-            _h = neuropixel.trace_header(version=1)
-        h = {k: np.asarray(v)[:nc] for k, v in _h.items()}
-
-    # Determine checkpoint path
-    if cadzow_checkpoint_file is None:
-        cadzow_npy = out_h5.with_suffix(".cadzow_tmp.npy")
-        delete_checkpoint = True
-    else:
-        cadzow_npy = Path(cadzow_checkpoint_file)
-        delete_checkpoint = False
-    checkpoint_existed = cadzow_npy.exists()
-
-    # Saturation detection on the raw LFP band, before any pre-processing obscures the
-    # clipping.  Produces (a) a boolean .npy used to late-mute the saturated stretches on
-    # the decimated output (after Cadzow), and (b) an interval table stored at insertion
-    # level in the HDF5 file.
-    # saturation_cbin runs its chunk detection in parallel over n_jobs workers.
-    saturation_file = None
-    saturation_intervals = None
-    saturation_attrs = None
-    sat_mute_window = 7
-    if detect_saturation:
-        import pandas as pd
-
-        sat_kwargs = dict(saturation_kwargs or {})
-        sat_mute_window = int(sat_kwargs.get("mute_window_samples", 7))
-        max_voltage = sat_kwargs.get("max_voltage", sr.range_volts[: sr.nc - sr.nsync])
-        v_per_sec = sat_kwargs.get("v_per_sec", None)
-        print("Detecting saturation …")
-        saturation_file = out_h5.with_suffix(".saturation_tmp.npy")
-        sat_pqt = saturation_cbin(
-            sr,
-            file_saturation=saturation_file,
-            n_jobs=n_jobs,
-            max_voltage=max_voltage,
-            v_per_sec=v_per_sec,
-            proportion=sat_kwargs.get("proportion", 0.2),
-            mute_window_samples=sat_mute_window,
-        )
-        df_sat = pd.read_parquet(sat_pqt)
-        saturation_intervals = df_sat[["start_sample", "stop_sample"]].to_numpy(np.int64)
-        if saturation_intervals.size:
-            n_saturated = int((saturation_intervals[:, 1] - saturation_intervals[:, 0]).sum())
-        else:
-            n_saturated = 0
-        saturation_attrs = {
-            "fs": float(sr.fs),
-            "ns_total": int(sr.ns),
-            "n_saturated_samples": n_saturated,
-            "saturated_fraction": float(n_saturated / sr.ns) if sr.ns else 0.0,
-            "v_per_sec": float(v_per_sec) if v_per_sec is not None else float("nan"),
-            "proportion": float(sat_kwargs.get("proportion", 0.2)),
-            "mute_window_samples": sat_mute_window,
-            "muted": bool(not checkpoint_existed),
-        }
-        n_int = 0 if saturation_intervals is None else saturation_intervals.shape[0]
-        print(f"  {n_int} saturated interval(s), {saturation_attrs['saturated_fraction']:.4%} of samples")
-
-    cadzow_params = None
-    if cadzow:
-        cadzow_params = {"bad_channels_as_missing": True, **cadzow_lfp_kwargs(h, **(cadzow_kwargs or {}))}
-
-    # Stage 1: decimate (+ optional Cadzow) → float32 checkpoint
-    if checkpoint_existed:
-        print(f"Using existing Cadzow checkpoint {cadzow_npy}")
-    else:
-        if channel_labels is None:
-            print("Detecting bad channels …")
-            channel_labels, xfeats_med = detect_bad_channels_cbin(sr, return_features=True)
-            n_bad = int(np.sum(channel_labels != 0))
-            print(f"  {n_bad} / {nc} channels flagged (labels: {np.unique(channel_labels, return_counts=True)})")
-            if fig_dir is not None:
-                import matplotlib.pyplot as plt
-                from ibldsp.plots import show_channels_labels
-
-                batch_dur = 1e4 / sr.fs
-                t_mid = (sr.rl - batch_dur) / 2
-                sl = slice(int(t_mid * sr.fs), int((t_mid + batch_dur) * sr.fs))
-                raw_batch = sr[sl, :nc].T
-                fig, _ = show_channels_labels(raw_batch, sr.fs, channel_labels, xfeats_med, psd_hf_threshold=1.4)
-                fig.suptitle(bin_file.stem, fontsize=9)
-                fig_path = Path(fig_dir).joinpath(f"bad_channels_{bin_file.stem}.png")
-                fig.savefig(fig_path, dpi=150)
-                plt.close(fig)
-                print(f"  Channel labels figure → {fig_path}")
-        resample_denoise_lfp_cbin(
-            bin_file,
-            q=q,
-            output=cadzow_npy,
-            dtype=np.float32,
-            channel_labels=channel_labels,
-            highpass_cutoff=highpass_cutoff,
-            car=car,
-            cadzow_kwargs=cadzow_params,
-            n_jobs=n_jobs,
-            saturation_file=saturation_file,
-            mute_window_samples=sat_mute_window,
-        )
+    # Stage 1: pre-process → float32 checkpoint
+    delete_checkpoint = cadzow_checkpoint_file is None
+    cadzow_npy = out_h5.with_suffix(".cadzow_tmp.npy") if delete_checkpoint else Path(cadzow_checkpoint_file)
+    pre = preprocess_bin(
+        bin_file,
+        cadzow_npy,
+        q=q,
+        h=h,
+        cadzow=cadzow,
+        cadzow_kwargs=cadzow_kwargs,
+        channel_labels=channel_labels,
+        n_jobs=n_jobs,
+        highpass_cutoff=highpass_cutoff,
+        car=car,
+        fig_dir=fig_dir,
+        detect_saturation=detect_saturation,
+        saturation_kwargs=saturation_kwargs,
+    )
 
     # Stage 2: compress checkpoint → HDF5
     compress_to_h5(
         cadzow_npy,
         out_h5,
         recording=recording,
-        sglx_meta=sglx_meta,
-        h=h,
+        sglx_meta=_spikeglx.Reader(bin_file, open=False).meta,
+        h=pre.h,
         chunk=chunk,
         overlap=overlap,
         epsilon=epsilon,
         alpha=alpha,
-        fs=fs_lf,
+        fs=pre.fs,
         t0_sync=t0_sync,
         fs_sync=fs_sync,
-        channels={"labels": channel_labels} if channel_labels is not None else None,
-        n_jobs=n_jobs,
-        saturation_intervals=saturation_intervals,
-        saturation_attrs=saturation_attrs,
+        channels={"labels": pre.channel_labels} if pre.channel_labels is not None else None,
+        n_jobs=os.cpu_count() if n_jobs == -1 else n_jobs,
+        saturation_intervals=pre.saturation_intervals,
+        saturation_attrs=pre.saturation_attrs,
         basis_size=basis_size,
-        processing={
-            # a reused checkpoint was made by an earlier call: its settings are not known here
-            "cadzow": None if checkpoint_existed else cadzow_params,
-            "q": q,
-            "highpass_cutoff": highpass_cutoff,
-            "car": car,
-            "checkpoint_reused": checkpoint_existed,
-        },
+        processing=pre.processing,
     )
 
     if delete_checkpoint:
         cadzow_npy.unlink()
-    if saturation_file is not None:
-        saturation_file.unlink(missing_ok=True)
-        saturation_file.with_suffix(".pqt").unlink(missing_ok=True)
-
     return out_h5
 
 

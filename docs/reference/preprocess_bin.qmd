@@ -1,0 +1,62 @@
+# preprocess_bin { #lfpack.preprocess_bin }
+
+```python
+preprocess_bin(
+    bin_file,
+    out_npy,
+    q=10,
+    h=None,
+    cadzow=True,
+    cadzow_kwargs=None,
+    channel_labels=None,
+    n_jobs=4,
+    highpass_cutoff=0.5,
+    car=True,
+    fig_dir=None,
+    detect_saturation=True,
+    saturation_kwargs=None,
+)
+```
+
+Pre-process a raw LFP binary without compressing it: the first stage of `compress_bin_to_h5`.
+
+In order: saturation detection and bad-channel detection on the raw band; ADC sample alignment (NP1);
+highpass; bad-channel interpolation; common median reference; decimation; Cadzow denoising; muting of the
+saturated stretches.  The result is streamed to disk, so the recording never has to fit in memory.
+
+## Parameters {.doc-section .doc-section-parameters}
+
+| Name              | Type        | Description                                                                                                                                                                                       | Default    |
+|-------------------|-------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------|
+| bin_file          | path - like | SpikeGLX LFP binary (.cbin or .bin), with its .meta file in the same directory.                                                                                                                   | _required_ |
+| out_npy           | path - like | Output array (ns // q, nc), float32, in volts.  The removed common median is saved next to it as ``<stem>_car.npy``.  An existing file is reused as is: delete it to process the recording again. | _required_ |
+| q                 |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+| h                 |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+| cadzow            |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+| cadzow_kwargs     |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+| channel_labels    |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+| n_jobs            |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+| highpass_cutoff   |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+| car               |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+| fig_dir           |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+| detect_saturation |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+| saturation_kwargs |             | See `compress_bin_to_h5`.                                                                                                                                                                         | `10`       |
+
+## Returns {.doc-section .doc-section-returns}
+
+| Name   | Type            | Description                                                                    |
+|--------|-----------------|--------------------------------------------------------------------------------|
+|        | PreprocessedLFP | Output file, sampling rate, geometry, channel labels, saturation and settings. |
+
+## Raises {.doc-section .doc-section-raises}
+
+| Name   | Type       | Description                                                                                             |
+|--------|------------|---------------------------------------------------------------------------------------------------------|
+|        | ValueError | With ``cadzow=True``, if channels share a position (multi-shank recordings): split them by shank first. |
+
+## Examples {.doc-section .doc-section-examples}
+
+```python
+>>> pre = lfpack.preprocess_bin("probe.lf.cbin", "probe_lf250.npy")
+>>> sr = pre.open()  # 250 Hz reader with the probe geometry
+```

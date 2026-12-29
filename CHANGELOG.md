@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `preprocess_bin`: the pre-processing stage of `compress_bin_to_h5` on its own, for analyses that need clean 250 Hz LFP without the codec. Returns a `PreprocessedLFP` (file, geometry, channel labels, saturation, settings) whose `open()` gives a `spikeglx.Reader`. `compress_bin_to_h5` calls it; its output is unchanged.
 
 ### Documentation
+- BWM dataset page moves to the v06 `fine` archive (2026-12-29): ships fine tier only, with the same compressed waveforms and channel annotations as v05 and updated probe sync knots for the 22 revised BWM insertions (17 from `2026-Q4` rev `2026-12-14` + 5 from `2027-Q1` rev `2026-12-21`; 31 total including 9 non-BWM ephys-atlas insertions in the `_all.h5` archive).
 - BWM dataset page moves to the v05 archives (lfpack 1.2.0, 699 recordings): tier table, a versions table (v03 / v04 / v05), v05 decoding and CSD results, and compression examples of four benchmark chunks. The landing page shows one of them; the codec figure of the pipeline page cites its analysis.
 
 ## [1.2.0] - 2026-10-26

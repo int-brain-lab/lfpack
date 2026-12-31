@@ -46,6 +46,12 @@ class ChunkGroupReader:
     def __len__(self):
         return len(self._cg)
 
+    def iter_u_scaled(self):
+        """Yield ``(U_scaled, ns_original)`` for every chunk without reading wavelet coefficients."""
+        for ci in range(len(self._cg)):
+            grp = self._cg[str(ci)]
+            yield grp["U_scaled"][()], int(grp.attrs["ns_original"])
+
     def results(self, ci):
         """Chunk ``ci`` as the per-chunk dict accepted by the writers."""
         grp = self._cg[str(ci)]

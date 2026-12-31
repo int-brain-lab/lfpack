@@ -258,6 +258,19 @@ class CodecReader:
     def __len__(self):
         return self.table.size
 
+    def iter_u_scaled(self):
+        """Yield ``(U_scaled, ns_original)`` for every chunk without reading wavelet coefficients."""
+        basis = self._basis
+        u_vals = self._cg["u_values"][()]
+        u_norms = self._cg["u_norms"][()]
+        ranks = self.table["rank"].astype(np.int64)
+        ns_orig = self.table["ns_original"].astype(np.int64)
+        for ci in range(self.table.size):
+            r = int(ranks[ci])
+            c = u_vals[self._u_offsets[ci] : self._u_offsets[ci + 1]].reshape(-1, r).astype(np.float32)
+            norms = u_norms[self._norm_offsets[ci] : self._norm_offsets[ci + 1]]
+            yield (basis @ c) * norms, int(ns_orig[ci])
+
     def chunk(self, ci):
         """
         Load one codec chunk.
